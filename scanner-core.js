@@ -5,9 +5,10 @@ export function parseLockfile(fileName, text, manifest = null) {
   if (lower === "package-lock.json" || lower === "npm-shrinkwrap.json" || lower.endsWith(".json")) return parseNpmLock(text, manifest);
   if (lower === "pnpm-lock.yaml" || lower === "pnpm-lock.yml") return parsePnpmLock(text, manifest);
   if (lower === "yarn.lock") return parseYarnLock(text, manifest);
+  if (lower === "requirements.lock" || lower === "requirements.lock.txt") return parseRequirements(text, true);
   if (lower === "requirements.txt" || lower.endsWith(".txt")) return parseRequirements(text);
   if (lower === "poetry.lock" || lower === "uv.lock") return parseTomlLock(text, manifest);
-  return { packages: [], skipped: 0, message: "Choose package-lock.json, pnpm-lock.yaml, yarn.lock, requirements.txt, poetry.lock, or uv.lock." };
+  return { packages: [], skipped: 0, message: "Choose package-lock.json, pnpm-lock.yaml, yarn.lock, requirements.txt or requirements.lock, poetry.lock, or uv.lock." };
 }
 
 function parseNpmLock(text, manifest) {
@@ -121,14 +122,25 @@ function packageNameFromSelector(selector) {
   return name || null;
 }
 
-function parseRequirements(text) {
+function parseRequirements(text, generatedLock = false) {
   const packages = new Map(); let skipped = 0;
-  for (const raw of text.split(/\r?\n/)) {
+  const lines = text.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    const raw = lines[index];
     const line = raw.replace(/\s+#.*$/, "").trim();
     if (!line || line.startsWith("#") || line.startsWith("-")) continue;
     const match = line.match(/^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*==\s*([^\s;#]+)/);
     if (!match || !isExactVersion(match[2])) { skipped++; continue; }
-    addPackage(packages, normalizePythonName(match[1]), match[2], "PyPI", true, "production");
+    const metadata = [];
+    for (let next = index + 1; next < lines.length; next++) {
+      const detail = lines[next].trim();
+      if (detail && !detail.startsWith("#") && !detail.startsWith("--hash=") && !detail.endsWith("\\")) break;
+      metadata.push(detail);
+    }
+    const direct = generatedLock
+      ? (/\bvia\s+-r\s+/i.test(metadata.join("\n")) ? true : (/\bvia\b/i.test(metadata.join("\n")) ? false : null))
+      : true;
+    addPackage(packages, normalizePythonName(match[1]), match[2], "PyPI", direct, "production");
   }
   return parsed(packages, skipped);
 }
@@ -183,6 +195,34 @@ function parsed(packages, skipped) { return { packages: [...packages.values()], 
 function failed(message) { return { packages: [], skipped: 0, message }; }
 function isExactVersion(value) { return VERSION_PATTERN.test(String(value)); }
 
+export function aggregateParsedFiles(sources) {
+  const packages = new Map();
+  const files = [];
+  let skipped = 0;
+  for (const source of sources) {
+    const sourcePath = source.path || source.name || "unknown lockfile";
+    files.push(sourcePath);
+    skipped += source.parsed?.skipped || 0;
+    for (const item of source.parsed?.packages || []) {
+      const key = `${item.ecosystem}|${item.name.toLowerCase()}|${item.version}`;
+      const existing = packages.get(key);
+      if (!existing) {
+        packages.set(key, { ...item, sourcePaths: [sourcePath] });
+        continue;
+      }
+      const directValues = new Set([existing.direct, item.direct].filter((value) => value === true || value === false));
+      const scopes = new Set([existing.scope, item.scope].filter((value) => value && value !== "unknown"));
+      packages.set(key, {
+        ...existing,
+        direct: directValues.size === 1 ? [...directValues][0] : null,
+        scope: scopes.size === 0 ? "unknown" : scopes.size === 1 ? [...scopes][0] : "mixed",
+        sourcePaths: [...new Set([...existing.sourcePaths, sourcePath])]
+      });
+    }
+  }
+  return { packages: [...packages.values()], skipped, files };
+}
+
 export function packageNameFromPath(path) {
   const pieces = path.split("node_modules/");
   if (pieces.length < 2) return null;
@@ -220,6 +260,7 @@ export function toStoredFinding(item) {
     packageName: item.pkg.name,
     version: item.pkg.version,
     ecosystem: item.pkg.ecosystem,
+    sourceFiles: item.pkg.sourcePaths || [],
     direct: item.pkg.direct ?? null,
     scope: item.pkg.scope || "unknown",
     id: item.id,
@@ -252,9 +293,10 @@ export function toSarif(findings, lockfilePath) {
       ruleId: finding.id,
       level: severityLevel === "critical" || severityLevel === "high" ? "error" : severityLevel === "moderate" || severityLevel === "medium" ? "warning" : "note",
       message: { text: `${finding.packageName}@${finding.version}: ${finding.summary}` },
-      locations: [{ physicalLocation: { artifactLocation: { uri: lockfilePath.replace(/\\/g, "/") } } }],
+      locations: (finding.sourceFiles?.length ? finding.sourceFiles : [lockfilePath]).map((sourcePath) => ({ physicalLocation: { artifactLocation: { uri: sourcePath.replace(/\\/g, "/") } } })),
       partialFingerprints: { "dependency-watch/v1": `${finding.ecosystem}|${finding.packageName.toLowerCase()}|${finding.id}` }
     };
   });
   return { version: "2.1.0", $schema: "https://json.schemastore.org/sarif-2.1.0.json", runs: [{ tool: { driver: { name: "Dependency Watch", informationUri: "https://github.com/", rules: [...rules.values()] } }, results }] };
 }
+

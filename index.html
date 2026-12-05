@@ -24,7 +24,7 @@
         <section class="hero">
           <div class="eyebrow"><span class="eyebrow-line"></span> OPEN SOURCE SECURITY</div>
           <h1>Know what your<br /><span>dependencies bring in.</span></h1>
-          <p class="hero-copy">Scan a public GitHub project. We check its pinned packages against real vulnerability records and show you what needs attention.</p>
+          <p class="hero-copy">Scan a public GitHub project, including supported lockfiles in subfolders. We check its pinned packages against real vulnerability records and show you what needs attention.</p>
         </section>
 
         <section class="scan-card" aria-labelledby="scan-title">
@@ -37,7 +37,7 @@
             <div class="input-row"><span class="input-icon">↗</span><input id="repo-input" type="url" spellcheck="false" placeholder="https://github.com/owner/repository" value="https://github.com/axios/axios" /><button class="scan-button" type="submit"><span>Scan project</span><span class="button-arrow">→</span></button></div>
             <div class="form-foot"><span>Try a real public project:</span><button id="example-button" class="text-button" type="button">axios/axios <span>↗</span></button><span class="foot-separator">·</span><span>Or scan a lockfile</span><label class="upload-link" for="file-input">Choose file</label><input id="file-input" type="file" accept=".json,.txt,.yaml,.yml,.lock" hidden /></div>
           </form>
-          <div class="supported"><span class="check-mini">✓</span> npm, pnpm, Yarn, pinned requirements, Poetry and uv lockfiles</div>
+          <div class="supported"><span class="check-mini">✓</span> npm, pnpm, Yarn, pinned requirements.txt / requirements.lock, Poetry and uv</div>
         </section>
 
         <section id="status" class="status-panel" aria-live="polite" hidden></section>
@@ -65,10 +65,11 @@
           <div id="history-list"></div>
         </section>
 
-        <section class="how-section"><div class="step-label">HOW IT WORKS <span class="how-rule"></span></div><div class="how-grid"><article><span class="how-number">01</span><div><h3>Read the lockfile</h3><p>We inspect package names and exact versions from the public repo or a file you choose.</p></div></article><article><span class="how-number">02</span><div><h3>Check real advisories</h3><p>Those versions are checked against OSV, an open vulnerability database.</p></div></article><article><span class="how-number">03</span><div><h3>Show useful details</h3><p>Review affected packages, advisory links, severity when available, and fixed versions.</p></div></article></div></section>
+      <section class="how-section"><div class="step-label">HOW IT WORKS <span class="how-rule"></span></div><div class="how-grid"><article><span class="how-number">01</span><div><h3>Find the lockfiles</h3><p>We look throughout the public repo and combine supported lockfiles from its subfolders.</p></div></article><article><span class="how-number">02</span><div><h3>Check real advisories</h3><p>Exact package versions are checked against OSV, an open vulnerability database.</p></div></article><article><span class="how-number">03</span><div><h3>Show useful details</h3><p>Review affected packages, the lockfile path, advisory links, severity when available, and fixed versions.</p></div></article></div></section>
       </main>
       <footer><span>DEPENDENCY WATCH <span class="footer-muted">· LIVE DATA</span></span><span>History stays in this browser; package names and versions go to OSV.</span></footer>
     </div>
     <script type="module" src="app.js"></script>
   </body>
 </html>
+

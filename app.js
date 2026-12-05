@@ -1,7 +1,12 @@
-import { compareRecords, parseLockfile, severityRank, toStoredFinding } from "./scanner-core.js";
+import { aggregateParsedFiles, compareRecords, parseLockfile, severityRank, toStoredFinding } from "./scanner-core.js";
 
 const HISTORY_KEY = "dependency-watch.history.v1";
 const HISTORY_LIMIT = 40;
+const LOCKFILE_NAMES = new Set(["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-lock.yml", "yarn.lock", "requirements.txt", "requirements.lock", "poetry.lock", "uv.lock"]);
+const IGNORED_DIRECTORY_NAMES = new Set([".git", "node_modules", ".venv", "venv", "site-packages", "vendor", "dist", "build", ".next", "coverage"]);
+const MAX_REPOSITORY_LOCKFILES = 50;
+const MAX_LOCKFILE_BYTES = 5 * 1024 * 1024;
+const MAX_REPOSITORY_LOCKFILE_BYTES = 25 * 1024 * 1024;
 
 const form = document.querySelector("#scan-form");
 const repoInput = document.querySelector("#repo-input");
@@ -81,24 +86,47 @@ async function loadFromRepository({ owner, repo }) {
   const base = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
   const metadata = await getJson(base, "GitHub");
   if (metadata.private) throw new Error("This repository is private. Choose a public repository or upload a lockfile.");
-  const files = await getJson(`${base}/contents?ref=${encodeURIComponent(metadata.default_branch)}`, "GitHub");
-  if (!Array.isArray(files)) throw new Error("GitHub did not return a repository file list.");
-  const priorities = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt", "poetry.lock", "uv.lock"];
-  const lock = priorities.map((name) => files.find((item) => item.name === name)).find(Boolean);
-  if (!lock) throw new Error("No supported lockfile was found in the repository root. Upload a supported lockfile, or try a public repo with an npm or Python lockfile.");
-  const response = await fetch(lock.download_url, { headers: { Accept: "text/plain" } });
-  if (!response.ok) throw new Error(`Could not read ${lock.name} from GitHub (HTTP ${response.status}).`);
-  const text = await response.text();
-  const manifestName = lock.name === "poetry.lock" || lock.name === "uv.lock" ? "pyproject.toml" : "package.json";
-  const manifestItem = files.find((item) => item.name === manifestName);
-  let manifest = null;
-  if (manifestItem?.download_url && manifestName === "package.json") {
-    try {
-      const manifestResponse = await fetch(manifestItem.download_url, { headers: { Accept: "text/plain" } });
-      if (manifestResponse.ok) manifest = await manifestResponse.json();
-    } catch { /* The lockfile remains usable when the optional manifest cannot be read. */ }
-  }
-  return { name: lock.name, text, manifest };
+  const tree = await getJson(`${base}/git/trees/${encodeURIComponent(metadata.default_branch)}?recursive=1`, "GitHub");
+  if (!Array.isArray(tree.tree)) throw new Error("GitHub did not return the repository file tree.");
+  if (tree.truncated) throw new Error("GitHub truncated this repository’s file tree, so a complete scan isn’t possible. Upload its lockfiles directly.");
+  const discoveredLockfiles = tree.tree.filter((entry) => entry.type === "blob" && LOCKFILE_NAMES.has(entry.path.split("/").at(-1).toLowerCase()) && !entry.path.split("/").some((part) => IGNORED_DIRECTORY_NAMES.has(part.toLowerCase())));
+  const requirementLockDirectories = new Set(discoveredLockfiles.filter((entry) => entry.path.split("/").at(-1).toLowerCase() === "requirements.lock").map((entry) => entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : ""));
+  const lockfiles = discoveredLockfiles.filter((entry) => {
+    if (entry.path.split("/").at(-1).toLowerCase() !== "requirements.txt") return true;
+    const folder = entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
+    return !requirementLockDirectories.has(folder);
+  });
+  if (!lockfiles.length) throw new Error("No supported dependency lockfiles were found in this repository. Add a supported lockfile or upload one directly.");
+  if (lockfiles.length > MAX_REPOSITORY_LOCKFILES) throw new Error(`Found ${lockfiles.length} lockfiles. The repository scan limit is ${MAX_REPOSITORY_LOCKFILES}; upload the specific lockfiles you want to scan.`);
+  const oversized = lockfiles.find((entry) => entry.size > MAX_LOCKFILE_BYTES);
+  if (oversized) throw new Error(`${oversized.path} is larger than the 5 MB per-lockfile limit.`);
+  if (lockfiles.reduce((total, entry) => total + (entry.size || 0), 0) > MAX_REPOSITORY_LOCKFILE_BYTES) throw new Error("The discovered lockfiles exceed the 25 MB total scan limit.");
+
+  const treePaths = new Set(tree.tree.filter((entry) => entry.type === "blob").map((entry) => entry.path));
+  const textCache = new Map();
+  const readText = async (filePath) => {
+    if (textCache.has(filePath)) return textCache.get(filePath);
+    const branchPath = metadata.default_branch.split("/").map(encodeURIComponent).join("/");
+    const fileUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${branchPath}/${filePath.split("/").map(encodeURIComponent).join("/")}`;
+    const response = await fetch(fileUrl, { headers: { Accept: "text/plain" } });
+    if (!response.ok) throw new Error(`Could not read ${filePath} from GitHub (HTTP ${response.status}).`);
+    const text = await response.text();
+    if (new TextEncoder().encode(text).length > MAX_LOCKFILE_BYTES) throw new Error(`${filePath} is larger than the 5 MB per-file limit.`);
+    textCache.set(filePath, text);
+    return text;
+  };
+  const sources = await Promise.all(lockfiles.map(async (lock) => {
+    const folder = lock.path.includes("/") ? lock.path.slice(0, lock.path.lastIndexOf("/")) : "";
+    const name = lock.path.split("/").at(-1);
+    const isPythonLock = ["poetry.lock", "uv.lock"].includes(name.toLowerCase());
+    const manifestPath = [folder, isPythonLock ? "pyproject.toml" : "package.json"].filter(Boolean).join("/");
+    let manifest = null;
+    if (treePaths.has(manifestPath) && manifestPath.endsWith("package.json")) {
+      try { manifest = JSON.parse(await readText(manifestPath)); } catch { /* The lockfile remains usable without its optional manifest. */ }
+    }
+    return { path: lock.path, name, text: await readText(lock.path), manifest };
+  }));
+  return { files: sources, fileName: `${sources.length} lockfile${sources.length === 1 ? "" : "s"}` };
 }
 
 async function getJson(url, service) {
@@ -112,12 +140,17 @@ async function getJson(url, service) {
 async function runScan(loadFile, sourceLabel, sourceKey) {
   setBusy(true);
   resultsSection.hidden = true;
-  showProgress("Connecting to GitHub and reading the project lockfile…");
+  showProgress("Connecting to GitHub and locating dependency lockfiles…");
   try {
-    const file = await loadFile();
-    const parsed = parseLockfile(file.name, file.text, file.manifest);
-    if (!parsed.packages.length) throw new Error(parsed.message || "No exact package versions were found in this file.");
-    if (parsed.packages.length > 1000) throw new Error(`This lockfile contains ${parsed.packages.length} packages. The demo limit is 1,000 per scan.`);
+    const input = await loadFile();
+    const sources = input.files || [{ path: input.path || input.name, name: input.name, text: input.text, manifest: input.manifest }];
+    const parsedSources = sources.map((file) => ({ path: file.path || file.name, parsed: parseLockfile(file.name || file.path.split("/").at(-1), file.text, file.manifest) }));
+    const parsed = aggregateParsedFiles(parsedSources);
+    if (!parsed.packages.length) {
+      const parserMessage = parsedSources.map((source) => source.parsed.message).find(Boolean);
+      throw new Error(parserMessage || `No exact package versions were found in ${parsed.files.length} supported lockfile${parsed.files.length === 1 ? "" : "s"}.`);
+    }
+    if (parsed.packages.length > 1000) throw new Error(`These lockfiles contain ${parsed.packages.length} unique packages. The demo limit is 1,000 per scan.`);
     showProgress(`Checking ${parsed.packages.length} exact package versions against OSV…`);
     const findings = await queryOsv(parsed.packages);
     const previous = getLatestRecord(sourceKey);
@@ -125,7 +158,8 @@ async function runScan(loadFile, sourceLabel, sourceKey) {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       sourceKey,
       sourceLabel,
-      fileName: file.name,
+      fileName: input.fileName || (parsed.files.length === 1 ? parsed.files[0] : `${parsed.files.length} lockfiles`),
+      lockfiles: parsed.files,
       scannedAt: new Date().toISOString(),
       packageCount: parsed.packages.length,
       skipped: parsed.skipped || 0,
@@ -242,6 +276,11 @@ function renderFindings() {
     const packageContext = document.createElement("span"); packageContext.className = "finding-context";
     packageContext.textContent = `${item.direct === true ? "Direct" : item.direct === false ? "Transitive" : "Dependency level unknown"} · ${item.scope === "unknown" ? "scope unknown" : item.scope}`;
     meta.append(packageContext);
+    if (item.sourceFiles?.length) {
+      const sourceFiles = document.createElement("span"); sourceFiles.className = "finding-context";
+      sourceFiles.textContent = `Found in ${item.sourceFiles.join(", ")}`;
+      meta.append(sourceFiles);
+    }
     if (item.cvssScore !== null && item.cvssScore !== undefined) {
       const cvss = document.createElement("span"); cvss.className = "finding-context"; cvss.textContent = `CVSS ${item.cvssScore}`; meta.append(cvss);
     }
@@ -300,3 +339,4 @@ function showProgress(message) {
   statusPanel.querySelector(".status-line span:last-child").textContent = message; statusPanel.hidden = false;
 }
 function showError(message) { statusPanel.className = "status-panel error"; statusPanel.textContent = message; statusPanel.hidden = false; }
+

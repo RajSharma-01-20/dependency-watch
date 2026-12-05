@@ -6,8 +6,8 @@ It is a practical way to answer: **“Do any of the libraries pinned in this pro
 
 ## What works
 
-- Scan a public GitHub repository's root lockfile, or upload a lockfile from your computer.
-- Parse npm `package-lock.json` / `npm-shrinkwrap.json`, pnpm `pnpm-lock.yaml`, Yarn `yarn.lock`, pinned Python `requirements.txt`, Poetry `poetry.lock`, and uv `uv.lock`.
+- Scan supported lockfiles throughout a public GitHub repository, including files in monorepo subfolders, or upload one lockfile from your computer.
+- Parse npm `package-lock.json` / `npm-shrinkwrap.json`, pnpm `pnpm-lock.yaml`, Yarn `yarn.lock`, pinned Python `requirements.txt` / `requirements.lock`, Poetry `poetry.lock`, and uv `uv.lock`.
 - Check exact package versions against the live OSV API; show advisory severity when supplied, CVSS score when supplied, advisory link, and fixed versions when listed.
 - Show direct/transitive and development/production context when the lockfile or manifest provides enough evidence; otherwise explicitly show “unknown.”
 - Search and filter results, keep real scan history in the current browser, compare repeat scans, and export JSON.
@@ -23,7 +23,7 @@ Node.js 22+ is required for the CLI; the browser app itself is static. From this
 python -m http.server 8182 --bind 127.0.0.1
 ```
 
-Open <http://localhost:8182>. Scanning requires internet access. The GitHub scanner currently checks the repository root and chooses the first supported lockfile. For monorepos or a specific subfolder, upload that folder's lockfile directly.
+Open <http://localhost:8182>. Scanning requires internet access. The GitHub scanner finds supported lockfiles throughout the repository, skips common generated/vendor directories, and combines their package versions into one scan. It stops if GitHub truncates the repository tree, if more than 50 lockfiles are found, if a lockfile is larger than 5 MB, if the lockfiles exceed 25 MB total, or if more than 1,000 unique package versions are found. It reports which lockfile path each advisory came from. Private repositories are not supported.
 
 ## Run from terminal / CI
 
@@ -33,16 +33,17 @@ The CLI uses Node.js built-in modules; no npm install or third-party package is 
 npm run scan -- .\package-lock.json
 npm run scan -- .\pnpm-lock.yaml --fail-on high
 npm run scan -- .\requirements.txt --fail-on moderate --sarif results.sarif
+npm run scan -- .\path\to\repository --fail-on high
 ```
 
-Supported failure levels are `low`, `moderate`, `high`, and `critical`. A finding at or above the selected threshold exits with status 1. Input, parsing, or OSV errors exit with status 2, so a service failure cannot be reported as a clean scan. The CLI checks up to 1,000 exact package versions per run.
+Pass a file to scan one lockfile, or a directory to discover and combine supported lockfiles recursively. The directory scan skips common generated/vendor directories and is limited to 50 lockfiles, 5 MB per lockfile, and 1,000 unique package versions. Supported failure levels are `low`, `moderate`, `high`, and `critical`. A finding at or above the selected threshold exits with status 1. Input, parsing, or OSV errors exit with status 2, so a service failure cannot be reported as a clean scan.
 
 To upload the output in GitHub Actions, grant the workflow the permissions required by GitHub code scanning, then use the official `github/codeql-action/upload-sarif` action with `results.sarif`. The scanner does not need a GitHub token to check local lockfiles.
 
 ## Data and privacy
 
 - **Uploaded lockfiles:** read by the browser; their contents are not uploaded to an app server.
-- **Public repository scans:** the browser fetches repository metadata and the selected root lockfile from GitHub.
+- **Public repository scans:** the browser fetches repository metadata, the file tree, the discovered lockfiles, and nearby `package.json` manifests from GitHub.
 - **OSV:** package names and exact versions are sent to OSV for advisory matching. The CLI does the same from the machine running it.
 - **History:** browser scan history is stored only in that browser's local storage. It is not a user account, cloud history, or shared audit log. Use **Clear history** to remove it.
 - **Reports:** JSON and SARIF exports are generated locally by the browser or CLI.
@@ -82,3 +83,4 @@ node -e "JSON.parse(require('node:fs').readFileSync('infrastructure/template.jso
 ```
 
 GitHub Actions runs the parser and report tests, JavaScript syntax checks, and CloudFormation JSON validation on pushes and pull requests.
+
