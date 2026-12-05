@@ -4,8 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node --check app.js && node --check scanner-core.js && node --check scripts/scan.mjs",
+    "check": "node --check app.js && node --check scanner-core.js && node --check scripts/scan.mjs && node --check scripts/coverage-benchmark.mjs",
     "test": "node --test",
-    "scan": "node scripts/scan.mjs"
+    "scan": "node scripts/scan.mjs",
+    "coverage": "node scripts/coverage-benchmark.mjs"
   }
 }
+

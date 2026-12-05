@@ -1,9 +1,8 @@
-import { aggregateParsedFiles, compareRecords, parseLockfile, severityRank, toStoredFinding } from "./scanner-core.js";
+import { aggregateParsedFiles, compareRecords, isSupportedLockfile, parseLockfile, severityRank, toStoredFinding } from "./scanner-core.js";
 
 const HISTORY_KEY = "dependency-watch.history.v1";
 const HISTORY_LIMIT = 40;
-const LOCKFILE_NAMES = new Set(["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-lock.yml", "yarn.lock", "requirements.txt", "requirements.lock", "poetry.lock", "uv.lock"]);
-const IGNORED_DIRECTORY_NAMES = new Set([".git", "node_modules", ".venv", "venv", "site-packages", "vendor", "dist", "build", ".next", "coverage"]);
+const IGNORED_DIRECTORY_NAMES = new Set([".git", ".dependency-watch", "node_modules", ".venv", "venv", "site-packages", "vendor", "dist", "build", ".next", "coverage", ".gradle", "target", "obj", "bin", ".dart_tool", "pods", "deriveddata"]);
 const MAX_REPOSITORY_LOCKFILES = 50;
 const MAX_LOCKFILE_BYTES = 5 * 1024 * 1024;
 const MAX_REPOSITORY_LOCKFILE_BYTES = 25 * 1024 * 1024;
@@ -11,6 +10,7 @@ const MAX_REPOSITORY_LOCKFILE_BYTES = 25 * 1024 * 1024;
 const form = document.querySelector("#scan-form");
 const repoInput = document.querySelector("#repo-input");
 const fileInput = document.querySelector("#file-input");
+const folderInput = document.querySelector("#folder-input");
 const statusPanel = document.querySelector("#status");
 const resultsSection = document.querySelector("#results");
 const scanButton = form.querySelector("button[type=submit]");
@@ -34,13 +34,8 @@ form.addEventListener("submit", async (event) => {
   await runScan(() => loadFromRepository(repository), label, `repo:${label.toLowerCase()}`);
 });
 
-fileInput.addEventListener("change", async () => {
-  const file = fileInput.files?.[0];
-  if (!file) return;
-  if (file.size > 5 * 1024 * 1024) { showError("Lockfiles must be smaller than 5 MB in this demo."); fileInput.value = ""; return; }
-  await runScan(async () => ({ name: file.name, text: await file.text() }), file.name, `file:${file.name.toLowerCase()}`);
-  fileInput.value = "";
-});
+fileInput.addEventListener("change", () => scanLocalFiles([...(fileInput.files || [])]));
+folderInput.addEventListener("change", () => scanLocalFiles([...(folderInput.files || [])]));
 
 document.querySelector("#export-button").addEventListener("click", exportCurrentReport);
 document.querySelector("#finding-search").addEventListener("input", renderFindings);
@@ -82,25 +77,88 @@ function parseGitHubUrl(value) {
   } catch { return null; }
 }
 
+async function scanLocalFiles(files) {
+  if (!files.length) return;
+  const selected = files
+    .filter((file) => isSupportedLockfile(file.name) && !localFilePath(file).split("/").some((part) => IGNORED_DIRECTORY_NAMES.has(part.toLowerCase())))
+    .sort((a, b) => localFilePath(a).localeCompare(localFilePath(b)));
+  const lockDirectories = new Set(selected
+    .filter((file) => ["requirements.lock", "requirements.lock.txt"].includes(file.name.toLowerCase()))
+    .map((file) => localFilePath(file).split("/").slice(0, -1).join("/")));
+  const lockfiles = selected.filter((file) => file.name.toLowerCase() !== "requirements.txt" || !lockDirectories.has(localFilePath(file).split("/").slice(0, -1).join("/")));
+  if (!lockfiles.length) {
+    folderInput.value = ""; fileInput.value = "";
+    showError("No supported lockfiles were selected. Choose a project folder containing one of the lockfile types listed above.");
+    return;
+  }
+  const issue = validateLockfileSizes(lockfiles);
+  if (issue) {
+    folderInput.value = ""; fileInput.value = ""; showError(issue); return;
+  }
+  const filesByPath = new Map(files.map((file) => [localFilePath(file), file]));
+  const sources = await Promise.all(lockfiles.map(async (file) => {
+    const path = localFilePath(file);
+    const manifestName = manifestNameForLockfile(file.name);
+    const manifestPath = manifestName ? [...filesByPath.keys()].find((candidate) => candidate === [...path.split("/").slice(0, -1), manifestName].filter(Boolean).join("/")) : null;
+    const manifestFile = manifestPath ? filesByPath.get(manifestPath) : null;
+    return {
+      path,
+      name: file.name,
+      text: await file.text(),
+      manifest: manifestFile ? await readManifestValue(manifestFile.name, await manifestFile.text()) : null
+    };
+  }));
+  const directoryName = lockfiles[0].webkitRelativePath?.split("/")[0];
+  const sourceLabel = directoryName && lockfiles.every((file) => file.webkitRelativePath) ? directoryName : `${lockfiles.length} selected lockfile${lockfiles.length === 1 ? "" : "s"}`;
+  const identity = lockfiles.map(localFilePath).sort().join("|");
+  await runScan(async () => ({ files: sources, fileName: `${sources.length} lockfile${sources.length === 1 ? "" : "s"}` }), sourceLabel, `local:${identity}`);
+  folderInput.value = ""; fileInput.value = "";
+}
+
+function localFilePath(file) { return file.webkitRelativePath || file.name; }
+
+function validateLockfileSizes(files) {
+  if (files.length > MAX_REPOSITORY_LOCKFILES) return `This scan found ${files.length} supported lockfiles. The limit is ${MAX_REPOSITORY_LOCKFILES}; choose fewer lockfiles.`;
+  const oversized = files.find((file) => file.size > MAX_LOCKFILE_BYTES);
+  if (oversized) return `${localFilePath(oversized)} is larger than the 5 MB per-file limit.`;
+  if (files.reduce((sum, file) => sum + file.size, 0) > MAX_REPOSITORY_LOCKFILE_BYTES) return "The selected lockfiles exceed the 25 MB total scan limit.";
+  return "";
+}
+
+function manifestNameForLockfile(name) {
+  const lower = name.toLowerCase();
+  if (["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-lock.yml", "yarn.lock"].includes(lower)) return "package.json";
+  if (["poetry.lock", "uv.lock", "requirements.txt", "requirements.lock", "requirements.lock.txt"].includes(lower)) return "pyproject.toml";
+  if (lower === "composer.lock") return "composer.json";
+  if (lower === "cargo.lock") return "Cargo.toml";
+  if (lower === "go.sum") return "go.mod";
+  return null;
+}
+
+async function readManifestValue(name, text) {
+  if (name.toLowerCase().endsWith(".json")) {
+    try { return JSON.parse(text); } catch { return null; }
+  }
+  return text;
+}
+
 async function loadFromRepository({ owner, repo }) {
   const base = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
   const metadata = await getJson(base, "GitHub");
-  if (metadata.private) throw new Error("This repository is private. Choose a public repository or upload a lockfile.");
+  if (metadata.private) throw new Error("This repository is private. Choose its project folder on your device to scan it locally.");
   const tree = await getJson(`${base}/git/trees/${encodeURIComponent(metadata.default_branch)}?recursive=1`, "GitHub");
   if (!Array.isArray(tree.tree)) throw new Error("GitHub did not return the repository file tree.");
-  if (tree.truncated) throw new Error("GitHub truncated this repository’s file tree, so a complete scan isn’t possible. Upload its lockfiles directly.");
-  const discoveredLockfiles = tree.tree.filter((entry) => entry.type === "blob" && LOCKFILE_NAMES.has(entry.path.split("/").at(-1).toLowerCase()) && !entry.path.split("/").some((part) => IGNORED_DIRECTORY_NAMES.has(part.toLowerCase())));
-  const requirementLockDirectories = new Set(discoveredLockfiles.filter((entry) => entry.path.split("/").at(-1).toLowerCase() === "requirements.lock").map((entry) => entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : ""));
+  if (tree.truncated) throw new Error("GitHub shortened this repository’s file list, so a complete scan can’t be confirmed. Choose the project folder on your device to scan it locally.");
+  const discoveredLockfiles = tree.tree.filter((entry) => entry.type === "blob" && isSupportedLockfile(entry.path) && !entry.path.split("/").some((part) => IGNORED_DIRECTORY_NAMES.has(part.toLowerCase())));
+  const requirementLockDirectories = new Set(discoveredLockfiles.filter((entry) => ["requirements.lock", "requirements.lock.txt"].includes(entry.path.split("/").at(-1).toLowerCase())).map((entry) => entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : ""));
   const lockfiles = discoveredLockfiles.filter((entry) => {
     if (entry.path.split("/").at(-1).toLowerCase() !== "requirements.txt") return true;
     const folder = entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
     return !requirementLockDirectories.has(folder);
   });
-  if (!lockfiles.length) throw new Error("No supported dependency lockfiles were found in this repository. Add a supported lockfile or upload one directly.");
-  if (lockfiles.length > MAX_REPOSITORY_LOCKFILES) throw new Error(`Found ${lockfiles.length} lockfiles. The repository scan limit is ${MAX_REPOSITORY_LOCKFILES}; upload the specific lockfiles you want to scan.`);
-  const oversized = lockfiles.find((entry) => entry.size > MAX_LOCKFILE_BYTES);
-  if (oversized) throw new Error(`${oversized.path} is larger than the 5 MB per-lockfile limit.`);
-  if (lockfiles.reduce((total, entry) => total + (entry.size || 0), 0) > MAX_REPOSITORY_LOCKFILE_BYTES) throw new Error("The discovered lockfiles exceed the 25 MB total scan limit.");
+  if (!lockfiles.length) throw new Error("No supported dependency lockfiles were found. Choose a local project folder or select lockfiles directly.");
+  const sizeIssue = validateLockfileSizes(lockfiles.map((entry) => ({ ...entry, name: entry.path })));
+  if (sizeIssue) throw new Error(sizeIssue.replace(/^This scan found/, "Found").replace(/; choose fewer lockfiles\.$/, "; upload the specific lockfiles you want to scan."));
 
   const treePaths = new Set(tree.tree.filter((entry) => entry.type === "blob").map((entry) => entry.path));
   const textCache = new Map();
@@ -118,11 +176,11 @@ async function loadFromRepository({ owner, repo }) {
   const sources = await Promise.all(lockfiles.map(async (lock) => {
     const folder = lock.path.includes("/") ? lock.path.slice(0, lock.path.lastIndexOf("/")) : "";
     const name = lock.path.split("/").at(-1);
-    const isPythonLock = ["poetry.lock", "uv.lock"].includes(name.toLowerCase());
-    const manifestPath = [folder, isPythonLock ? "pyproject.toml" : "package.json"].filter(Boolean).join("/");
+    const manifestName = manifestNameForLockfile(name);
+    const manifestPath = [folder, manifestName].filter(Boolean).join("/");
     let manifest = null;
-    if (treePaths.has(manifestPath) && manifestPath.endsWith("package.json")) {
-      try { manifest = JSON.parse(await readText(manifestPath)); } catch { /* The lockfile remains usable without its optional manifest. */ }
+    if (manifestName && treePaths.has(manifestPath)) {
+      manifest = await readManifestValue(manifestName, await readText(manifestPath));
     }
     return { path: lock.path, name, text: await readText(lock.path), manifest };
   }));
@@ -131,8 +189,8 @@ async function loadFromRepository({ owner, repo }) {
 
 async function getJson(url, service) {
   const response = await fetch(url, { headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" } });
-  if (response.status === 404) throw new Error("Repository not found, or it is not public.");
-  if (response.status === 403 || response.status === 429) throw new Error(`${service} request limit reached. Try again later, or upload the lockfile directly.`);
+  if (response.status === 404) throw new Error("Repository not found or not public. For a private repository, choose its project folder on your device.");
+  if (response.status === 403 || response.status === 429) throw new Error(`${service} request limit reached. Try again later, or choose the local project folder.`);
   if (!response.ok) throw new Error(`${service} request failed (HTTP ${response.status}).`);
   return response.json();
 }
@@ -140,7 +198,7 @@ async function getJson(url, service) {
 async function runScan(loadFile, sourceLabel, sourceKey) {
   setBusy(true);
   resultsSection.hidden = true;
-  showProgress("Connecting to GitHub and locating dependency lockfiles…");
+  showProgress("Reading dependency files and preparing package versions…");
   try {
     const input = await loadFile();
     const sources = input.files || [{ path: input.path || input.name, name: input.name, text: input.text, manifest: input.manifest }];
@@ -150,7 +208,7 @@ async function runScan(loadFile, sourceLabel, sourceKey) {
       const parserMessage = parsedSources.map((source) => source.parsed.message).find(Boolean);
       throw new Error(parserMessage || `No exact package versions were found in ${parsed.files.length} supported lockfile${parsed.files.length === 1 ? "" : "s"}.`);
     }
-    if (parsed.packages.length > 1000) throw new Error(`These lockfiles contain ${parsed.packages.length} unique packages. The demo limit is 1,000 per scan.`);
+    if (parsed.packages.length > 5000) throw new Error(`These lockfiles contain ${parsed.packages.length} unique packages. The scan limit is 5,000 per scan.`);
     showProgress(`Checking ${parsed.packages.length} exact package versions against OSV…`);
     const findings = await queryOsv(parsed.packages);
     const previous = getLatestRecord(sourceKey);
@@ -163,7 +221,12 @@ async function runScan(loadFile, sourceLabel, sourceKey) {
       scannedAt: new Date().toISOString(),
       packageCount: parsed.packages.length,
       skipped: parsed.skipped || 0,
-      findings: findings.map(toStoredFinding)
+      skippedReasons: parsed.skippedReasons || {},
+      findings: findings.map((finding) => {
+        const stored = toStoredFinding(finding);
+        const guidance = getFixGuidance(stored);
+        return { ...stored, remediation: guidance.copy, suggestedCommand: guidance.command || null };
+      })
     };
     currentRecord = record;
     previousRecord = previous;
@@ -206,21 +269,16 @@ async function queryOsv(packages) {
 }
 
 function renderResults(record, previous) {
-  document.querySelector("#result-title").textContent = record.findings.length ? "Issues to review" : "No known issues found";
-  document.querySelector("#scan-meta").textContent = `${record.sourceLabel} · ${record.fileName} · ${formatDate(record.scannedAt)}`;
+  document.querySelector("#result-title").textContent = record.findings.length
+    ? `Review ${record.findings.length} ${record.findings.length === 1 ? "dependency" : "dependencies"}`
+    : "No known issues found";
+  document.querySelector("#scan-meta").textContent = `${record.sourceLabel} · ${formatDate(record.scannedAt)}`;
   const changes = compareRecords(record, previous);
-  const counts = { Critical: 0, High: 0, Moderate: 0 };
-  for (const item of record.findings) {
-    const label = item.severity.toLowerCase();
-    if (label === "critical") counts.Critical++;
-    else if (label === "high") counts.High++;
-    else if (label === "moderate" || label === "medium") counts.Moderate++;
-  }
+  const lockfileCount = record.lockfiles?.length || 1;
   const cards = [
-    ["PACKAGES CHECKED", record.packageCount, ""],
-    ["KNOWN ADVISORIES", record.findings.length, record.findings.length ? "danger" : "good"],
-    ["HIGH / CRITICAL", counts.High + counts.Critical, counts.High + counts.Critical ? "danger" : ""],
-    [previous ? "NEW SINCE LAST SCAN" : "NEW SINCE LAST SCAN", previous ? changes.added.length : "—", changes.added.length ? "danger" : ""]
+    ["Versions checked", record.packageCount, ""],
+    ["Lockfiles scanned", lockfileCount, ""],
+    ["Known issues", record.findings.length, record.findings.length ? "danger" : "good"]
   ];
   const grid = document.querySelector("#summary-grid"); grid.replaceChildren();
   for (const [label, value, mood] of cards) {
@@ -228,7 +286,12 @@ function renderResults(record, previous) {
     box.innerHTML = "<span class='summary-label'></span><strong></strong>";
     box.querySelector(".summary-label").textContent = label; box.querySelector("strong").textContent = value; grid.append(box);
   }
-  document.querySelector("#findings-caption").textContent = `${record.findings.length} advisory match${record.findings.length === 1 ? "" : "es"} · ${record.packageCount} exact version${record.packageCount === 1 ? "" : "s"} checked${record.skipped ? ` · ${record.skipped} unsupported or unpinned entr${record.skipped === 1 ? "y" : "ies"} skipped` : ""}`;
+  document.querySelector("#findings-caption").textContent = `${record.findings.length} match${record.findings.length === 1 ? "" : "es"} among ${record.packageCount} pinned package versions`;
+  const coverageNote = document.querySelector("#coverage-note");
+  coverageNote.hidden = !record.skipped;
+  coverageNote.textContent = record.skipped
+    ? `Coverage note: ${record.skipped} entries were not checked (${Object.entries(record.skippedReasons || {}).map(([reason, count]) => `${count} ${describeSkippedReason(reason)}`).join("; ") || "the lockfile format could not identify an exact package version"}). They are not included in these results.`
+    : "";
   const changeSummary = document.querySelector("#change-summary");
   changeSummary.hidden = false; changeSummary.replaceChildren();
   if (changes.isFirst) {
@@ -247,6 +310,16 @@ function renderResults(record, previous) {
   resultsSection.hidden = false;
 }
 
+function describeSkippedReason(reason) {
+  return ({
+    non_exact_version: "versions were not pinned to one exact release",
+    missing_or_non_exact_version: "lock entries lacked an exact release",
+    missing_package_name: "entries lacked package names",
+    unsupported_requirement_syntax: "dependency syntax is not supported",
+    unsupported_source: "packages came from a non-registry source"
+  })[reason] || `${reason.replaceAll("_", " ")} entries`;
+}
+
 function renderFindings() {
   if (!currentRecord) return;
   const query = document.querySelector("#finding-search").value.trim().toLowerCase();
@@ -258,35 +331,115 @@ function renderFindings() {
   const list = document.querySelector("#findings-list"); list.replaceChildren();
   if (!findings.length) {
     const empty = document.createElement("div"); empty.className = "empty-findings";
-    const title = document.createElement("strong"); title.textContent = currentRecord.findings.length ? "No findings match these filters" : "No matching vulnerability records";
-    const copy = document.createElement("span"); copy.textContent = currentRecord.findings.length ? "Change the severity filter or search term to see other results." : "OSV returned no known advisories for the exact package versions in this lockfile.";
+    const title = document.createElement("strong"); title.textContent = currentRecord.findings.length ? "No issues match these filters" : "No known issues in the versions checked";
+    const copy = document.createElement("span"); copy.textContent = currentRecord.findings.length ? "Change the severity filter or search term to see other results." : "OSV did not return a known advisory for the pinned versions in these lockfiles. This does not cover unpinned or unsupported dependencies.";
     empty.append(title, copy); list.append(empty); return;
   }
   for (const item of findings) {
     const row = document.createElement("article"); row.className = "finding";
-    const main = document.createElement("div");
+    const top = document.createElement("div"); top.className = "finding-top";
     const name = document.createElement("div");
     const packageName = document.createElement("span"); packageName.className = "finding-name"; packageName.textContent = item.packageName;
-    const version = document.createElement("span"); version.className = "finding-version"; version.textContent = `· v${item.version}`;
+    const version = document.createElement("span"); version.className = "finding-version"; version.textContent = item.version;
     name.append(packageName, version);
-    const summary = document.createElement("div"); summary.className = "finding-summary"; summary.textContent = item.summary;
+    const badge = document.createElement("span"); badge.className = `badge ${item.severity.toLowerCase()}`; badge.textContent = item.severity === "Unrated" ? "SEVERITY NOT RATED" : `${item.severity.toUpperCase()} SEVERITY`;
+    top.append(name, badge);
+    const summary = document.createElement("p"); summary.className = "finding-summary"; summary.textContent = item.summary;
+    const why = document.createElement("div"); why.className = "plain-line"; why.textContent = "What this means";
+    const explanation = document.createElement("p"); explanation.className = "finding-explanation";
+    explanation.textContent = item.ecosystem === "Go"
+      ? `OSV lists an advisory for this version. Go's go.sum can keep checksums for older versions, so confirm this version is selected by your current build before updating.`
+      : `OSV lists a security advisory for this exact version of ${item.packageName}. Review the advisory details below before choosing an update.`;
+    const guidance = item.remediation ? { copy: item.remediation, command: item.suggestedCommand } : getFixGuidance(item);
+    const fixBox = document.createElement("div"); fixBox.className = "fix-box";
+    const fixHeading = document.createElement("div"); fixHeading.className = "fix-heading"; fixHeading.textContent = "How to fix it";
+    const fixCopy = document.createElement("p"); fixCopy.className = "fix-copy"; fixCopy.textContent = guidance.copy;
+    fixBox.append(fixHeading, fixCopy);
+    if (guidance.command) { const command = document.createElement("code"); command.className = "fix-command"; command.textContent = guidance.command; fixBox.append(command); }
     const meta = document.createElement("div"); meta.className = "finding-meta";
-    const badge = document.createElement("span"); badge.className = `badge ${item.severity.toLowerCase()}`; badge.textContent = item.severity.toUpperCase(); meta.append(badge);
-    const link = document.createElement("a"); link.className = "advisory-link"; link.href = `https://osv.dev/vulnerability/${encodeURIComponent(item.id)}`; link.target = "_blank"; link.rel = "noopener noreferrer"; link.textContent = item.id; meta.append(link);
-    const packageContext = document.createElement("span"); packageContext.className = "finding-context";
-    packageContext.textContent = `${item.direct === true ? "Direct" : item.direct === false ? "Transitive" : "Dependency level unknown"} · ${item.scope === "unknown" ? "scope unknown" : item.scope}`;
-    meta.append(packageContext);
+    const relationship = document.createElement("span"); relationship.className = "finding-context"; relationship.textContent = relationshipText(item.direct);
+    const scope = document.createElement("span"); scope.className = "finding-context"; scope.textContent = scopeText(item.scope);
+    meta.append(relationship, scope);
+    const link = document.createElement("a"); link.className = "advisory-link"; link.href = `https://osv.dev/vulnerability/${encodeURIComponent(item.id)}`; link.target = "_blank"; link.rel = "noopener noreferrer"; link.textContent = `Read advisory ${item.id} ↗`; meta.append(link);
     if (item.sourceFiles?.length) {
       const sourceFiles = document.createElement("span"); sourceFiles.className = "finding-context";
-      sourceFiles.textContent = `Found in ${item.sourceFiles.join(", ")}`;
+      sourceFiles.textContent = `Lockfile: ${item.sourceFiles.join(", ")}`;
       meta.append(sourceFiles);
     }
     if (item.cvssScore !== null && item.cvssScore !== undefined) {
       const cvss = document.createElement("span"); cvss.className = "finding-context"; cvss.textContent = `CVSS ${item.cvssScore}`; meta.append(cvss);
     }
-    main.append(name, summary, meta); row.append(main);
-    const fix = document.createElement("div"); fix.className = "fixed-text"; fix.textContent = item.fixedVersions.length ? `Fixed in ${item.fixedVersions.join(", ")}` : "No fixed version listed"; row.append(fix); list.append(row);
+    row.append(top, summary, why, explanation, fixBox, meta); list.append(row);
   }
+}
+
+function relationshipText(direct) {
+  if (direct === true) return "Added directly to this project";
+  if (direct === false) return "Brought in by another package";
+  return "Dependency path not determined";
+}
+
+function scopeText(scope) {
+  if (scope === "production") return "Used by the app";
+  if (scope === "development") return "Used for development or builds";
+  if (scope === "optional") return "Optional dependency";
+  if (scope === "mixed") return "Used in multiple contexts";
+  return "Usage context not determined";
+}
+
+function getFixGuidance(item) {
+  const fixed = item.fixedVersions?.[0];
+  const source = (item.sourceFiles?.[0] || "").toLowerCase();
+  const packageName = item.packageName;
+  const lockfile = item.sourceFiles?.[0] || "the lockfile";
+  if (!fixed) {
+    return { copy: "OSV has not listed a fixed release for this advisory. Open the advisory for maintainer guidance or a mitigation." };
+  }
+  if (item.direct === false) {
+    return {
+      copy: `Another dependency brings ${packageName} into the project. Find and update that parent package, then upgrade ${packageName} to ${fixed} or a later compatible version and regenerate ${lockfile}.`,
+      command: dependencyWhyCommand(item, source)
+    };
+  }
+  if (item.direct !== true) {
+    return { copy: `A fixed release is listed: ${fixed}. First check which package or tool manages ${packageName}, update it to this release or a later compatible one, then refresh ${lockfile}.` };
+  }
+  const command = directUpdateCommand(item, source, fixed);
+  const copy = `Update ${packageName} to ${fixed} or a later compatible release, then regenerate and commit the lockfile.`;
+  return { copy, command };
+}
+
+function directUpdateCommand(item, source, fixed) {
+  const name = item.packageName;
+  if (item.ecosystem === "npm") {
+    const manager = source.includes("pnpm-lock") ? "pnpm add" : source.includes("yarn.lock") ? "yarn add" : "npm install";
+    return `${manager} ${name}@${fixed}`;
+  }
+  if (item.ecosystem === "PyPI") {
+    if (source.includes("poetry.lock")) return `poetry update ${name}`;
+    if (source.includes("uv.lock")) return `uv lock --upgrade-package ${name}`;
+    if (source.includes("pipfile.lock")) return `pipenv update ${name}`;
+    return `Set ${name}==${fixed} in the requirements file, then reinstall`;
+  }
+  if (item.ecosystem === "crates.io") return `cargo update -p ${name} --precise ${fixed}`;
+  if (item.ecosystem === "Go") return `Confirm with go list -m all, then run go get ${name}@${fixed}`;
+  if (item.ecosystem === "RubyGems") return `bundle update ${name}`;
+  if (item.ecosystem === "Packagist") return `composer update ${name} --with-dependencies`;
+  if (item.ecosystem === "Maven") return "Update the version in your Gradle build file, then run ./gradlew dependencies --write-locks";
+  if (item.ecosystem === "Hex") return `mix deps.update ${name}`;
+  if (item.ecosystem === "Pub") return `dart pub upgrade ${name}`;
+  if (item.ecosystem === "NuGet") return `Set ${name} to ${fixed} in your .csproj, then run dotnet restore`;
+  if (item.ecosystem === "SwiftURL") return `Update the version in Package.swift, then run swift package resolve`;
+  return "Update the package to the fixed release in your package manager, then regenerate the lockfile";
+}
+
+function dependencyWhyCommand(item, source) {
+  const name = item.packageName;
+  if (item.ecosystem === "npm") return source.includes("pnpm-lock") ? `pnpm why ${name}` : source.includes("yarn.lock") ? `yarn why ${name}` : `npm explain ${name}`;
+  if (item.ecosystem === "Go") return `go mod why -m ${name}`;
+  if (item.ecosystem === "crates.io") return `cargo tree -i ${name}`;
+  if (item.ecosystem === "Packagist") return `composer why ${name}`;
+  return "Use your package manager's dependency tree to find which direct package brings this one in.";
 }
 
 function renderHistory() {

@@ -1,0 +1,61 @@
+# Copy this file to .github/workflows/dependency-watch.yml in the repository
+# whose dependencies you want to scan. Set fail-on to low, moderate, high, or critical.
+name: Dependency Watch
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      FAIL_ON: high
+    steps:
+      - name: Check out project
+        uses: actions/checkout@v4
+
+      - name: Check out Dependency Watch CLI
+        uses: actions/checkout@v4
+        with:
+          repository: RajSharma-01-20/dependency-watch
+          path: .dependency-watch
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Scan dependency lockfiles
+        run: >-
+          node .dependency-watch/scripts/scan.mjs .
+          --fail-on "$FAIL_ON"
+          --sarif dependency-watch.sarif
+          --markdown dependency-watch.md
+
+      - name: Add readable report to pull request summary
+        if: always() && hashFiles('dependency-watch.md') != ''
+        run: cat dependency-watch.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scan reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-watch-report
+          path: |
+            dependency-watch.md
+            dependency-watch.sarif
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Publish findings to GitHub code scanning
+        if: always() && hashFiles('dependency-watch.sarif') != '' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: dependency-watch.sarif
+

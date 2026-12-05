@@ -1,19 +1,26 @@
 # Dependency Watch
 
-Dependency Watch is an open-source dependency vulnerability checker. A developer gives it a public GitHub repository or a dependency lockfile; it reads the exact package versions, checks those versions against OSV's live vulnerability database, and shows matching advisories and available fixes.
+Dependency Watch is an open-source dependency vulnerability checker. Give it a public GitHub repository, a local project folder, or lockfiles. It reads exact package versions, checks them against OSV's live vulnerability database, and explains what a finding means and how to update it.
 
 It is a practical way to answer: **“Do any of the libraries pinned in this project have a known security advisory?”** It does not inspect application source code, prove exploitability, modify dependencies, or guarantee that a project is secure.
 
 ## What works
 
-- Scan supported lockfiles throughout a public GitHub repository, including files in monorepo subfolders, or upload one lockfile from your computer.
-- Parse npm `package-lock.json` / `npm-shrinkwrap.json`, pnpm `pnpm-lock.yaml`, Yarn `yarn.lock`, pinned Python `requirements.txt` / `requirements.lock`, Poetry `poetry.lock`, and uv `uv.lock`.
+- Scan supported lockfiles throughout a public GitHub repository or a project folder selected from your device, including monorepo subfolders. You can also choose individual lockfiles.
+- Parse npm `package-lock.json` / `npm-shrinkwrap.json`, pnpm `pnpm-lock.yaml`, Yarn `yarn.lock`, Python requirements / Poetry / uv / Pipenv locks, Cargo `Cargo.lock`, Go module checksums in `go.sum`, Ruby `Gemfile.lock`, PHP `composer.lock`, Gradle `gradle.lockfile` for Maven packages, Elixir `mix.lock`, Dart `pubspec.lock`, NuGet `packages.lock.json`, and Swift `Package.resolved`.
 - Check exact package versions against the live OSV API; show advisory severity when supplied, CVSS score when supplied, advisory link, and fixed versions when listed.
-- Show direct/transitive and development/production context when the lockfile or manifest provides enough evidence; otherwise explicitly show “unknown.”
+- Explain whether a package was added directly or brought in by another package when the lockfile or nearby manifest provides that evidence. Give an ecosystem-specific update command when enough information is available.
 - Search and filter results, keep real scan history in the current browser, compare repeat scans, and export JSON.
 - Run scans in a terminal or CI job with the included Node.js CLI, fail builds at a chosen severity, and emit SARIF for supported code-scanning tools.
 
-There are no preloaded findings or fictional project records. The result set comes from the supplied lockfile and the live OSV response at scan time.
+There are no preloaded findings or fictional project records. The result set comes from the supplied lockfiles and live OSV responses at scan time. Support is broad but not universal: a project must contain a supported file with exact versions, and the scanner does not inspect source code or resolve package managers itself. `go.sum` can retain checksums for versions no longer selected by the active Go build; verify a Go finding against `go list -m all`.
+
+## Understand a finding
+
+- **Direct** means the project lists the package itself. **Brought in by another package** means another dependency requires it.
+- The scan shows the affected version, severity when OSV provides one, advisory link, source lockfile, and fixed release when listed.
+- For direct dependencies, the result suggests a package-manager update step. For transitive dependencies, it suggests a command to find the parent package first. Dependency paths may show as unknown when the lockfile does not provide enough information.
+- The scanner does not change project files. Review the advisory and the suggested version before updating, then regenerate and commit the lockfile.
 
 ## Run the web app
 
@@ -23,7 +30,7 @@ Node.js 22+ is required for the CLI; the browser app itself is static. From this
 python -m http.server 8182 --bind 127.0.0.1
 ```
 
-Open <http://localhost:8182>. Scanning requires internet access. The GitHub scanner finds supported lockfiles throughout the repository, skips common generated/vendor directories, and combines their package versions into one scan. It stops if GitHub truncates the repository tree, if more than 50 lockfiles are found, if a lockfile is larger than 5 MB, if the lockfiles exceed 25 MB total, or if more than 1,000 unique package versions are found. It reports which lockfile path each advisory came from. Private repositories are not supported.
+Open <http://localhost:8182>. Scanning requires internet access. The GitHub scanner finds supported lockfiles throughout a public repository and combines package versions across subfolders. To scan a private repository, a project hosted outside GitHub, or files already on your computer, choose the local project folder instead; the browser reads those files locally. Both modes skip common generated/vendor directories where applicable, and report the lockfile path for each finding. Scan limits are 50 lockfiles, 5 MB per lockfile, 25 MB total, and 5,000 unique package versions. A truncated GitHub tree stops the scan because full coverage cannot be confirmed.
 
 ## Run from terminal / CI
 
@@ -36,14 +43,20 @@ npm run scan -- .\requirements.txt --fail-on moderate --sarif results.sarif
 npm run scan -- .\path\to\repository --fail-on high
 ```
 
-Pass a file to scan one lockfile, or a directory to discover and combine supported lockfiles recursively. The directory scan skips common generated/vendor directories and is limited to 50 lockfiles, 5 MB per lockfile, and 1,000 unique package versions. Supported failure levels are `low`, `moderate`, `high`, and `critical`. A finding at or above the selected threshold exits with status 1. Input, parsing, or OSV errors exit with status 2, so a service failure cannot be reported as a clean scan.
+Pass a file to scan one lockfile, or a directory to discover and combine supported lockfiles recursively. The directory scan skips common generated/vendor directories and is limited to 50 lockfiles, 5 MB per lockfile, 25 MB total, and 5,000 unique package versions. Supported failure levels are `low`, `moderate`, `high`, and `critical`. A finding at or above the selected threshold exits with status 1. Input, parsing, or OSV errors exit with status 2, so a service failure cannot be reported as a clean scan.
 
-To upload the output in GitHub Actions, grant the workflow the permissions required by GitHub code scanning, then use the official `github/codeql-action/upload-sarif` action with `results.sarif`. The scanner does not need a GitHub token to check local lockfiles.
+Add `--markdown report.md` to create a readable report with lockfiles scanned, exact versions checked, skipped-entry reasons, findings, and suggested next steps. For a ready-to-copy pull-request workflow, copy [`examples/github-actions/dependency-watch.yml`](examples/github-actions/dependency-watch.yml) into `.github/workflows/dependency-watch.yml` in the project you want to scan. Change `FAIL_ON` in that file to `low`, `moderate`, `high`, or `critical`. The workflow adds the Markdown report to the pull-request run summary, saves Markdown and SARIF as a downloadable artifact, and publishes SARIF to GitHub code scanning for same-repository pull requests when that feature is available. Fork pull requests still get the readable summary and artifact; GitHub restricts SARIF upload permissions for those runs. The scanner does not need a GitHub token to check local lockfiles.
+
+### Measure supported-file coverage
+
+Run `npm run coverage` to check named lockfiles from a curated set of public repositories across supported ecosystems against the live OSV API. It writes [`reports/coverage-benchmark.md`](reports/coverage-benchmark.md), including the repository and branch, lockfile path, checked exact-version counts, parser skip reasons, OSV matches, and sample failures. Re-run the command to refresh the report. It downloads public files from GitHub and queries OSV; no GitHub token is needed.
+
+This benchmark is evidence about the named sample only. It does not support a claim that the scanner covers a particular percentage or “the majority” of all GitHub repositories.
 
 ## Data and privacy
 
-- **Uploaded lockfiles:** read by the browser; their contents are not uploaded to an app server.
-- **Public repository scans:** the browser fetches repository metadata, the file tree, the discovered lockfiles, and nearby `package.json` manifests from GitHub.
+- **Local project folders and lockfiles:** read by the browser; their contents are not uploaded to an app server.
+- **Public repository scans:** the browser fetches repository metadata, the file tree, discovered lockfiles, and nearby manifests from GitHub.
 - **OSV:** package names and exact versions are sent to OSV for advisory matching. The CLI does the same from the machine running it.
 - **History:** browser scan history is stored only in that browser's local storage. It is not a user account, cloud history, or shared audit log. Use **Clear history** to remove it.
 - **Reports:** JSON and SARIF exports are generated locally by the browser or CLI.
