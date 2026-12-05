@@ -1,0 +1,20 @@
+name: Validate scanner
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check JavaScript syntax
+        run: npm run check
+      - name: Run scanner core tests
+        run: npm test
+      - name: Validate CloudFormation JSON
+        run: node -e "JSON.parse(require('node:fs').readFileSync('infrastructure/template.json', 'utf8'))"

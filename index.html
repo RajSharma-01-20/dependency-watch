@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f4f6f8" />
+    <title>Dependency Watch — Live dependency scanner</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="#" aria-label="Dependency Watch home">
+          <span class="brand-mark"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3.8 26 8v7.2c0 6.4-4.2 10.7-10 13-5.8-2.3-10-6.6-10-13V8l10-4.2Z"/><path d="m11.4 16 3.1 3.1 6.4-6.4"/></svg></span>
+          <span>dependency<span class="brand-light">watch</span></span>
+        </a>
+        <div class="topbar-right"><span class="live-dot"></span><span>Live vulnerability data</span><span class="top-divider"></span><span class="top-label">Public repositories</span></div>
+      </header>
+
+      <main>
+        <section class="hero">
+          <div class="eyebrow"><span class="eyebrow-line"></span> OPEN SOURCE SECURITY</div>
+          <h1>Know what your<br /><span>dependencies bring in.</span></h1>
+          <p class="hero-copy">Scan a public GitHub project. We check its pinned packages against real vulnerability records and show you what needs attention.</p>
+        </section>
+
+        <section class="scan-card" aria-labelledby="scan-title">
+          <div class="card-heading">
+            <div><div class="step-label">01 <span>START A SCAN</span></div><h2 id="scan-title">Choose a project</h2></div>
+            <div class="source-chip"><span class="github-icon">◉</span> GitHub</div>
+          </div>
+          <form id="scan-form">
+            <label for="repo-input">Public repository URL</label>
+            <div class="input-row"><span class="input-icon">↗</span><input id="repo-input" type="url" spellcheck="false" placeholder="https://github.com/owner/repository" value="https://github.com/axios/axios" /><button class="scan-button" type="submit"><span>Scan project</span><span class="button-arrow">→</span></button></div>
+            <div class="form-foot"><span>Try a real public project:</span><button id="example-button" class="text-button" type="button">axios/axios <span>↗</span></button><span class="foot-separator">·</span><span>Or scan a lockfile</span><label class="upload-link" for="file-input">Choose file</label><input id="file-input" type="file" accept=".json,.txt,.yaml,.yml,.lock" hidden /></div>
+          </form>
+          <div class="supported"><span class="check-mini">✓</span> npm, pnpm, Yarn, pinned requirements, Poetry and uv lockfiles</div>
+        </section>
+
+        <section id="status" class="status-panel" aria-live="polite" hidden></section>
+        <section id="results" hidden>
+          <div class="results-top"><div><div class="step-label">02 <span>SCAN RESULTS</span></div><h2 id="result-title">Findings</h2></div><div id="scan-meta" class="scan-meta"></div></div>
+          <div class="summary-grid" id="summary-grid"></div>
+          <div class="results-card"><div class="results-card-head"><div><h3>Dependency findings</h3><p id="findings-caption"></p></div><div class="data-source"><span class="live-dot"></span> OSV database</div></div><div id="findings-list"></div></div>
+          <div class="results-toolbar">
+            <div class="filter-group" role="group" aria-label="Filter findings">
+              <button class="filter-button active" data-filter="all" type="button">All</button>
+              <button class="filter-button" data-filter="critical" type="button">Critical</button>
+              <button class="filter-button" data-filter="high" type="button">High</button>
+              <button class="filter-button" data-filter="moderate" type="button">Moderate</button>
+              <button class="filter-button" data-filter="low" type="button">Low</button>
+            </div>
+            <input id="finding-search" type="search" placeholder="Find a package or advisory" aria-label="Search findings" />
+            <button id="export-button" class="export-button" type="button" disabled>Export report ↓</button>
+          </div>
+          <div id="change-summary" class="change-summary" hidden></div>
+          <p class="disclaimer">A clean result means no matching records were returned by OSV for the pinned packages scanned. It is not proof that the project has no security issues.</p>
+        </section>
+
+        <section id="history-section" class="history-section" aria-labelledby="history-title">
+          <div class="history-heading"><div><div class="step-label">SCAN HISTORY <span>STORED IN THIS BROWSER</span></div><h2 id="history-title">Your recent scans</h2></div><button id="clear-history" class="clear-button" type="button">Clear history</button></div>
+          <div id="history-list"></div>
+        </section>
+
+        <section class="how-section"><div class="step-label">HOW IT WORKS <span class="how-rule"></span></div><div class="how-grid"><article><span class="how-number">01</span><div><h3>Read the lockfile</h3><p>We inspect package names and exact versions from the public repo or a file you choose.</p></div></article><article><span class="how-number">02</span><div><h3>Check real advisories</h3><p>Those versions are checked against OSV, an open vulnerability database.</p></div></article><article><span class="how-number">03</span><div><h3>Show useful details</h3><p>Review affected packages, advisory links, severity when available, and fixed versions.</p></div></article></div></section>
+      </main>
+      <footer><span>DEPENDENCY WATCH <span class="footer-muted">· LIVE DATA</span></span><span>History stays in this browser; package names and versions go to OSV.</span></footer>
+    </div>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
