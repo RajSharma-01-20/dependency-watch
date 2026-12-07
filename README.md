@@ -1,5 +1,7 @@
 # Dependency Watch
 
+**Live demo:** <https://d2td1tenyerd3u.cloudfront.net/>
+
 Dependency Watch is an open-source dependency vulnerability checker. Give it a public GitHub repository, a local project folder, or lockfiles. It reads exact package versions, checks them against OSV's live vulnerability database, and explains what a finding means and how to update it.
 
 It is a practical way to answer: **“Do any of the libraries pinned in this project have a known security advisory?”** It does not inspect application source code, prove exploitability, modify dependencies, or guarantee that a project is secure.
@@ -67,24 +69,91 @@ Do not use this project to send confidential repository contents. OSV receives p
 
 The included CloudFormation template hosts the static website on a private S3 bucket behind CloudFront with HTTPS redirect, Origin Access Control, and security headers. It does not create an API, store scans in AWS, or provide sign-in. Browser history remains local; the CLI runs wherever you invoke it. This is the current honest architecture for the implemented features.
 
-Deployment requires AWS CLI v2 and an AWS profile with permissions to create/update CloudFormation, S3, and CloudFront resources. CloudFront and related AWS resources may incur charges. Review current AWS pricing before creating the stack.
+The public demo above runs in a personal AWS account. It can go offline if its CloudFormation stack is deleted or if the AWS Free account plan expires. On a paid account, AWS charges for billable usage.
 
-1. Install [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html).
-2. Configure an IAM Identity Center profile with `aws configure sso`, then sign in using `aws sso login --profile <profile-name>`.
-3. Run from this directory:
+### Deploy with AWS CloudShell
 
-   ```powershell
-   .\scripts\deploy.ps1 -Profile <profile-name> -Region us-east-1
-   ```
+CloudShell includes AWS CLI v2 and uses the AWS Console sign-in, so you do not need to install the CLI or create access keys. This also avoids IAM Identity Center setup, which is not supported in the new AWS Free account experience ([supported services](https://docs.aws.amazon.com/accounts/latest/reference/supported-services-sign-up-new.html)). If you use that experience, first find the assigned project region in **AWS Settings → Project → Overview → Additional Info**. Launch CloudShell in that region; do not assume `us-east-1` is available. The stack and S3 bucket are created in that region, while CloudFront is global.
 
-The script verifies the active AWS identity, creates or updates the stack, uploads only the static app files, invalidates CloudFront, and prints the HTTPS URL. The first distribution deployment can take several minutes. **No AWS deployment has been performed by this repository setup.**
+In CloudShell's Bash prompt, set `REGION` from the shell's current region. If it is blank, replace the example with the region shown in AWS Settings:
 
-To remove the deployment, first empty the S3 bucket whose name is in the stack outputs, then delete the CloudFormation stack:
+```bash
+REGION="${AWS_REGION}"
+# If REGION is empty, set it explicitly, for example:
+# REGION=ap-southeast-2
+printf 'Deploying in %s\n' "$REGION"
+aws sts get-caller-identity --region "$REGION"
+```
 
-```powershell
-$bucket = aws cloudformation describe-stacks --stack-name dependency-watch-demo --region us-east-1 --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue | [0]" --output text
-aws s3 rm "s3://$bucket/" --recursive
-aws cloudformation delete-stack --stack-name dependency-watch-demo --region us-east-1
+Clone this public repository and validate the template before creating resources:
+
+```bash
+git clone https://github.com/RajSharma-01-20/dependency-watch.git
+cd dependency-watch
+aws cloudformation validate-template \
+  --template-body file://infrastructure/template.json \
+  --region "$REGION"
+```
+
+Create or update the stack:
+
+```bash
+aws cloudformation deploy \
+  --region "$REGION" \
+  --stack-name dependency-watch-demo \
+  --template-file infrastructure/template.json \
+  --no-fail-on-empty-changeset
+```
+
+Upload the four static app files, then invalidate CloudFront so visitors receive the latest files:
+
+```bash
+BUCKET=$(aws cloudformation describe-stacks \
+  --region "$REGION" \
+  --stack-name dependency-watch-demo \
+  --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue | [0]" \
+  --output text)
+DIST_ID=$(aws cloudformation describe-stacks \
+  --region "$REGION" \
+  --stack-name dependency-watch-demo \
+  --query "Stacks[0].Outputs[?OutputKey=='DistributionId'].OutputValue | [0]" \
+  --output text)
+SITE_URL=$(aws cloudformation describe-stacks \
+  --region "$REGION" \
+  --stack-name dependency-watch-demo \
+  --query "Stacks[0].Outputs[?OutputKey=='WebsiteUrl'].OutputValue | [0]" \
+  --output text)
+
+aws s3 sync . "s3://${BUCKET}/" \
+  --region "$REGION" \
+  --delete \
+  --exclude "*" \
+  --include "index.html" \
+  --include "app.js" \
+  --include "scanner-core.js" \
+  --include "styles.css"
+aws cloudfront create-invalidation --distribution-id "$DIST_ID" --paths "/*"
+printf 'Site URL: %s\n' "$SITE_URL"
+```
+
+The first CloudFront deployment can take several minutes. To update the site later, run `git pull --ff-only` in the cloned repository, then rerun the upload and invalidation commands.
+
+For a regular AWS account with AWS CLI v2 and an already configured profile, the PowerShell helper is also available: `scripts/deploy.ps1 -Profile <profile> -Region <region>`.
+
+### Remove the deployment
+
+To take the site offline, empty the S3 bucket and then delete the CloudFormation stack:
+
+```bash
+REGION="${AWS_REGION}"
+BUCKET=$(aws cloudformation describe-stacks \
+  --region "$REGION" \
+  --stack-name dependency-watch-demo \
+  --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue | [0]" \
+  --output text)
+aws s3 rm "s3://${BUCKET}/" --recursive --region "$REGION"
+aws cloudformation delete-stack --stack-name dependency-watch-demo --region "$REGION"
+aws cloudformation wait stack-delete-complete --stack-name dependency-watch-demo --region "$REGION"
 ```
 
 ## Project checks
